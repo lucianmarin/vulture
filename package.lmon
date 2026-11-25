@@ -1,0 +1,5 @@
+name: "vulture"
+version: "0.1.0"
+entry: "vulture.str"
+deps:
+    strlib: "lucianmarin/strlib"

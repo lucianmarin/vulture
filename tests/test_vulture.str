@@ -1,0 +1,120 @@
+import vulture
+import json
+
+def _on_health(req: vulture.Request, resp: vulture.Response) -> None:
+    obj = json.json_object()
+    obj.set("status", json.json_str("ok"))
+    resp.media = obj
+
+def _on_user(req: vulture.Request, resp: vulture.Response) -> None:
+    username = req.get_path_param("username")
+    page = req.get_param_as_int("page", 1)
+    q = req.get_param("q", "")
+    obj = json.json_object()
+    obj.set("username", json.json_str(username))
+    obj.set("page", json.json_int(page))
+    obj.set("q", json.json_str(q))
+    resp.media = obj
+
+def _on_post(req: vulture.Request, resp: vulture.Response) -> None:
+    pid = req.get_path_param_as_int("id")
+    obj = json.json_object()
+    obj.set("id", json.json_int(pid))
+    resp.media = obj
+
+def _on_create(req: vulture.Request, resp: vulture.Response) -> None:
+    data = req.get_media()
+    resp.status = vulture.HTTP_201.copy()
+    resp.media = data
+
+def _auth_hook(req: vulture.Request, resp: vulture.Response) -> None:
+    if req.path == "/api/secret":
+        tok = req.get_header("Authorization")
+        if tok != "Bearer valid":
+            resp.status = vulture.HTTP_401.copy()
+            resp.text = '{"error":"Unauthorized"}'
+            resp.complete = True
+        else:
+            req.context["user"] = "lucian"
+
+def _on_secret(req: vulture.Request, resp: vulture.Response) -> None:
+    obj = json.json_object()
+    obj.set("user", json.json_str(req.context["user"].copy()))
+    resp.media = obj
+
+def main() -> None:
+    app = vulture.App()
+    app.add_before_hook(_auth_hook)
+    app.get("/health", _on_health)
+    app.get("/api/{username}/posts", _on_user)
+    app.get("/api/post/{id:int}", _on_post)
+    app.post("/api/items", _on_create)
+    app.get("/api/secret", _on_secret)
+
+    client = vulture.TestClient(app)
+
+    # 1. Basic GET + JSON response
+    r1 = client.simulate_get("/health")
+    assert r1.status_code() == 200
+    assert r1.render_body() == '{"status":"ok"}'
+
+    # 2. Path params + URL-decoded query params
+    r2 = client.simulate_get("/api/lucian/posts?page=3&q=hello+world%21")
+    assert r2.status_code() == 200
+    d2 = json.loads(r2.render_body())
+    u2 = d2.get("username")
+    assert u2 is not None and u2.as_str() == "lucian"
+    p2 = d2.get("page")
+    assert p2 is not None and p2.as_int() == 3
+    q2 = d2.get("q")
+    assert q2 is not None and q2.as_str() == "hello world!"
+
+    # 3. Typed {id:int} route param
+    r3 = client.simulate_get("/api/post/42")
+    assert r3.status_code() == 200
+    id3 = json.loads(r3.render_body()).get("id")
+    assert id3 is not None and id3.as_int() == 42
+
+    # Non-integer fails {id:int} match -> 404
+    r3b = client.simulate_get("/api/post/abc")
+    assert r3b.status_code() == 404
+
+    # 4. POST JSON body + 201 Created
+    r4 = client.simulate_post("/api/items", '{"name":"vulture"}')
+    assert r4.status_code() == 201
+    n4 = json.loads(r4.render_body()).get("name")
+    assert n4 is not None and n4.as_str() == "vulture"
+
+    # 5. 405 Method Not Allowed
+    r5 = client.simulate_delete("/health")
+    assert r5.status_code() == 405
+
+    # 6. Before hook short-circuit (401) and pass-through (200)
+    r6a = client.simulate_get("/api/secret")
+    assert r6a.status_code() == 401
+
+    hdrs: dict[str, str] = {"Authorization": "Bearer valid"}
+    r6b = client.simulate_get("/api/secret", hdrs)
+    assert r6b.status_code() == 200
+    u6 = json.loads(r6b.render_body()).get("user")
+    assert u6 is not None and u6.as_str() == "lucian"
+
+    # 7. Cookies & form body parsing
+    chdrs: dict[str, str] = {"cookie": "session=abc123; theme=dark"}
+    req7 = vulture.Request("POST", "/login", "", chdrs, "user=lucian&msg=hi+there")
+    assert req7.get_cookie("session") == "abc123"
+    assert req7.get_cookie("theme") == "dark"
+    form7 = req7.get_form()
+    assert form7["user"] == "lucian"
+    assert form7["msg"] == "hi there"
+
+    # 8. Redirect helper
+    resp8 = vulture.Response()
+    resp8.redirect("/login")
+    assert resp8.status_code() == 302
+    assert resp8.headers["Location"] == "/login"
+    assert resp8.complete
+
+    print("test_vulture: PASS")
+
+main()

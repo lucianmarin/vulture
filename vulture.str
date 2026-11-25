@@ -1,0 +1,607 @@
+# Vulture — Falcon-inspired HTTP/1.1 web framework for Stricta
+import json
+from json import DOM
+from typing import Callable
+
+# HTTP status constants
+HTTP_200: str = "200 OK"
+HTTP_201: str = "201 Created"
+HTTP_202: str = "202 Accepted"
+HTTP_204: str = "204 No Content"
+HTTP_301: str = "301 Moved Permanently"
+HTTP_302: str = "302 Found"
+HTTP_304: str = "304 Not Modified"
+HTTP_400: str = "400 Bad Request"
+HTTP_401: str = "401 Unauthorized"
+HTTP_403: str = "403 Forbidden"
+HTTP_404: str = "404 Not Found"
+HTTP_405: str = "405 Method Not Allowed"
+HTTP_409: str = "409 Conflict"
+HTTP_422: str = "422 Unprocessable Content"
+HTTP_429: str = "429 Too Many Requests"
+HTTP_500: str = "500 Internal Server Error"
+
+MEDIA_JSON: str = "application/json; charset=utf-8"
+MEDIA_TEXT: str = "text/plain; charset=utf-8"
+MEDIA_HTML: str = "text/html; charset=utf-8"
+
+# POSIX socket / pthread bindings
+@extern("socket")
+def _sock_socket(domain: i32, sock_type: i32, protocol: i32) -> i32:
+    pass
+
+@extern("setsockopt")
+def _sock_setsockopt(fd: i32, level: i32, optname: i32, optval: addr[u8], optlen: i32) -> i32:
+    pass
+
+@extern("bind")
+def _sock_bind(fd: i32, addr_ptr: addr[u8], addrlen: i32) -> i32:
+    pass
+
+@extern("listen")
+def _sock_listen(fd: i32, backlog: i32) -> i32:
+    pass
+
+@extern("accept")
+def _sock_accept(fd: i32, addr_ptr: addr[u8] | None, addrlen: addr[i32] | None) -> i32:
+    pass
+
+@extern("recv")
+def _sock_recv(fd: i32, buf: addr[u8], n: i64, flags: i32) -> i64:
+    pass
+
+@extern("send")
+def _sock_send(fd: i32, buf: addr[u8], n: i64, flags: i32) -> i64:
+    pass
+
+@extern("close")
+def _sock_close(fd: i32) -> i32:
+    pass
+
+@extern("malloc")
+def _c_malloc(size: i64) -> addr[u8]:
+    pass
+
+@extern("free")
+def _c_free(ptr: addr[u8]) -> None:
+    pass
+
+@extern("pthread_create")
+def _v_pthread_create(tid: addr[u8], attr: addr[u8] | None, start_routine: Callable[[addr[u8]], addr[u8] | None], arg: addr[u8] | None) -> i32:
+    pass
+
+@extern("pthread_detach")
+def _v_pthread_detach(tid: i64) -> i32:
+    pass
+
+def _hex_val(b: int) -> int:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 55
+    if b >= 97 and b <= 102:
+        return b - 87
+    return -1
+
+def url_decode(s: str) -> str:
+    n = len(s)
+    if n == 0:
+        return ""
+    p = s.bin
+    out = _c_malloc(i64(n + 1))
+    i = 0
+    j = 0
+    while i < n:
+        b = int(p[i])
+        if b == 43:
+            out[j] = u8(32)
+            j += 1
+            i += 1
+        elif b == 37 and i + 2 < n:
+            hi = _hex_val(int(p[i + 1]))
+            lo = _hex_val(int(p[i + 2]))
+            if hi >= 0 and lo >= 0:
+                out[j] = u8(hi * 16 + lo)
+                j += 1
+                i += 3
+            else:
+                out[j] = u8(b)
+                j += 1
+                i += 1
+        else:
+            out[j] = u8(b)
+            j += 1
+            i += 1
+    out[j] = u8(0)
+    res = unbin(out)
+    _c_free(out)
+    return res
+
+def parse_query_string(qs: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if len(qs) == 0:
+        return out
+    parts = qs.split("&")
+    for part in parts:
+        if len(part) == 0:
+            continue
+        eq = part.find("=")
+        if eq >= 0:
+            k = url_decode(part[0:eq])
+            v = url_decode(part[eq + 1:len(part)])
+            out[k] = v
+        else:
+            out[url_decode(part)] = ""
+    return out
+
+def _is_int_str(s: str) -> bool:
+    n = len(s)
+    if n == 0:
+        return False
+    i = 0
+    p = s.bin
+    if int(p[0]) == 45:
+        if n == 1:
+            return False
+        i = 1
+    while i < n:
+        b = int(p[i])
+        if b < 48 or b > 57:
+            return False
+        i += 1
+    return True
+
+class Request:
+    method: str
+    path: str
+    query_string: str
+    params: dict[str, str]
+    path_params: dict[str, str]
+    headers: dict[str, str]
+    cookies: dict[str, str]
+    body: str
+    context: dict[str, str]
+
+    def __init__(self, method: str, path: str, query_string: str, headers: dict[str, str], body: str) -> None:
+        self.method = method
+        self.path = path
+        self.query_string = query_string.copy()
+        self.params = parse_query_string(query_string)
+        self.path_params = {}
+        self.headers = headers
+        self.cookies = {}
+        if "cookie" in self.headers:
+            cparts = self.headers["cookie"].split(";")
+            for cp in cparts:
+                trimmed = cp.strip()
+                eq = trimmed.find("=")
+                if eq > 0:
+                    ck = trimmed[0:eq].strip()
+                    cv = trimmed[eq + 1:len(trimmed)].strip()
+                    self.cookies[ck] = cv
+        self.body = body
+        self.context = {}
+
+    def get_cookie(self, name: str, default: str = "") -> str:
+        if name in self.cookies:
+            return self.cookies[name].copy()
+        return default.copy()
+
+    def get_form(self) -> dict[str, str]:
+        return parse_query_string(self.body)
+
+    def get_param(self, name: str, default: str = "") -> str:
+        if name in self.params:
+            return self.params[name].copy()
+        return default.copy()
+
+    def get_param_as_int(self, name: str, default: int = 0) -> int:
+        if name in self.params:
+            v = self.params[name]
+            if _is_int_str(v):
+                return int(v)
+        return default
+
+    def get_path_param(self, name: str, default: str = "") -> str:
+        if name in self.path_params:
+            return self.path_params[name].copy()
+        return default.copy()
+
+    def get_path_param_as_int(self, name: str, default: int = 0) -> int:
+        if name in self.path_params:
+            v = self.path_params[name]
+            if _is_int_str(v):
+                return int(v)
+        return default
+
+    def get_header(self, name: str, default: str = "") -> str:
+        key = name.lower()
+        if key in self.headers:
+            return self.headers[key].copy()
+        return default.copy()
+
+    def get_media(self) -> DOM:
+        if len(self.body) == 0:
+            return json.json_null()
+        return json.loads(self.body)
+
+class Response:
+    status: str
+    content_type: str
+    text: str
+    media: DOM | None
+    headers: dict[str, str]
+    complete: bool
+
+    def __init__(self) -> None:
+        self.status = HTTP_200.copy()
+        self.content_type = MEDIA_JSON.copy()
+        self.text = ""
+        self.media = None
+        self.headers = {}
+        self.complete = False
+
+    def set_header(self, name: str, value: str) -> None:
+        self.headers[name] = value
+
+    def redirect(self, location: str, status: str = "") -> None:
+        if len(status) > 0:
+            self.status = status
+        else:
+            self.status = HTTP_302.copy()
+        self.headers["Location"] = location
+        self.complete = True
+
+    def set_cookie(self, name: str, value: str, path: str = "/", http_only: bool = True, secure: bool = False, same_site: str = "Lax") -> None:
+        cookie = f"{name}={value}; Path={path}"
+        if http_only:
+            cookie += "; HttpOnly"
+        if secure:
+            cookie += "; Secure"
+        if len(same_site) > 0:
+            cookie += f"; SameSite={same_site}"
+        self.headers["Set-Cookie"] = cookie
+
+    def render_body(self) -> str:
+        m = self.media
+        if m is not None:
+            return json.dumps(m)
+        return self.text.copy()
+
+    def status_code(self) -> int:
+        sp = self.status.find(" ")
+        if sp > 0:
+            return int(self.status[0:sp])
+        if _is_int_str(self.status):
+            return int(self.status)
+        return 200
+
+class _Route:
+    method: str
+    template: str
+    segments: list[str]
+    param_names: list[str]
+    param_is_int: list[bool]
+    handler: Callable[[Request, Response], None]
+
+    def __init__(self, method: str, template: str, handler: Callable[[Request, Response], None]) -> None:
+        self.method = method.upper()
+        self.template = template.copy()
+        self.segments = []
+        self.param_names = []
+        self.param_is_int = []
+        self.handler = handler
+
+        clean = template
+        if len(clean) > 1 and clean.endswith("/"):
+            clean = clean[0:len(clean) - 1]
+        parts = clean.split("/")
+        for part in parts:
+            if len(part) == 0:
+                continue
+            if part.startswith("{") and part.endswith("}"):
+                inner = part[1:len(part) - 1]
+                colon = inner.find(":")
+                if colon >= 0:
+                    pname = inner[0:colon]
+                    ptype = inner[colon + 1:len(inner)]
+                    self.segments.append("")
+                    self.param_names.append(pname)
+                    self.param_is_int.append(ptype == "int")
+                else:
+                    self.segments.append("")
+                    self.param_names.append(inner)
+                    self.param_is_int.append(False)
+            else:
+                self.segments.append(part.copy())
+                self.param_names.append("")
+                self.param_is_int.append(False)
+
+    def match_path(self, path_segs: list[str], out_params: dict[str, str]) -> bool:
+        if len(path_segs) != len(self.segments):
+            return False
+        i = 0
+        n = len(self.segments)
+        while i < n:
+            pname = self.param_names[i]
+            if len(pname) > 0:
+                val_s = path_segs[i]
+                if self.param_is_int[i] and not _is_int_str(val_s):
+                    return False
+                out_params[pname.copy()] = url_decode(val_s)
+            else:
+                if path_segs[i] != self.segments[i]:
+                    return False
+            i += 1
+        return True
+
+def _split_path(path: str) -> list[str]:
+    clean = path
+    if len(clean) > 1 and clean.endswith("/"):
+        clean = clean[0:len(clean) - 1]
+    out: list[str] = []
+    parts = clean.split("/")
+    for p in parts:
+        if len(p) > 0:
+            out.append(p.copy())
+    return out
+
+class App:
+    routes: list[_Route]
+    before_hooks: list[Callable[[Request, Response], None]]
+    after_hooks: list[Callable[[Request, Response], None]]
+
+    def __init__(self) -> None:
+        self.routes = []
+        self.before_hooks = []
+        self.after_hooks = []
+
+    def add_route(self, uri_template: str, method: str, handler: Callable[[Request, Response], None]) -> None:
+        self.routes.append(_Route(method, uri_template, handler))
+
+    def get(self, uri_template: str, handler: Callable[[Request, Response], None]) -> None:
+        self.add_route(uri_template, "GET", handler)
+
+    def post(self, uri_template: str, handler: Callable[[Request, Response], None]) -> None:
+        self.add_route(uri_template, "POST", handler)
+
+    def put(self, uri_template: str, handler: Callable[[Request, Response], None]) -> None:
+        self.add_route(uri_template, "PUT", handler)
+
+    def patch(self, uri_template: str, handler: Callable[[Request, Response], None]) -> None:
+        self.add_route(uri_template, "PATCH", handler)
+
+    def delete(self, uri_template: str, handler: Callable[[Request, Response], None]) -> None:
+        self.add_route(uri_template, "DELETE", handler)
+
+    def add_before_hook(self, hook: Callable[[Request, Response], None]) -> None:
+        self.before_hooks.append(hook)
+
+    def add_after_hook(self, hook: Callable[[Request, Response], None]) -> None:
+        self.after_hooks.append(hook)
+
+    def handle_request(self, req: Request) -> Response:
+        resp = Response()
+        path_segs = _split_path(req.path.copy())
+
+        matched_idx = -1
+        path_matched_other_method = False
+        matched_params: dict[str, str] = {}
+
+        i = 0
+        n = len(self.routes)
+        while i < n:
+            cand_params: dict[str, str] = {}
+            if self.routes[i].match_path(path_segs, cand_params):
+                if self.routes[i].method == req.method or (req.method == "HEAD" and self.routes[i].method == "GET"):
+                    matched_idx = i
+                    matched_params = cand_params
+                    break
+                else:
+                    path_matched_other_method = True
+            i += 1
+
+        if matched_idx < 0:
+            if path_matched_other_method:
+                resp.status = HTTP_405.copy()
+                resp.text = '{"error":"Method Not Allowed"}'
+            else:
+                resp.status = HTTP_404.copy()
+                resp.text = '{"error":"Not Found"}'
+            return resp
+
+        req.path_params = matched_params
+
+        for hook in self.before_hooks:
+            hook(req, resp)
+            if resp.complete:
+                return resp
+
+        h = self.routes[matched_idx].handler
+        h(req, resp)
+
+        for hook in self.after_hooks:
+            hook(req, resp)
+
+        return resp
+
+class TestClient:
+    app: App
+
+    def __init__(self, app: App) -> None:
+        self.app = app
+
+    def simulate_request(self, method: str, path: str, query_string: str = "", headers: dict[str, str] | None = None, body: str = "") -> Response:
+        raw_path = path
+        qs = query_string
+        qpos = raw_path.find("?")
+        if qpos >= 0:
+            qs = raw_path[qpos + 1:len(raw_path)]
+            raw_path = raw_path[0:qpos]
+        hdrs: dict[str, str] = {}
+        if headers is not None:
+            for k in headers.keys():
+                hdrs[k.lower()] = headers[k].copy()
+        req = Request(method.upper(), raw_path, qs, hdrs, body)
+        return self.app.handle_request(req)
+
+    def simulate_get(self, path: str, headers: dict[str, str] | None = None) -> Response:
+        return self.simulate_request("GET", path, "", headers, "")
+
+    def simulate_post(self, path: str, body: str = "", headers: dict[str, str] | None = None) -> Response:
+        return self.simulate_request("POST", path, "", headers, body)
+
+    def simulate_put(self, path: str, body: str = "", headers: dict[str, str] | None = None) -> Response:
+        return self.simulate_request("PUT", path, "", headers, body)
+
+    def simulate_delete(self, path: str, headers: dict[str, str] | None = None) -> Response:
+        return self.simulate_request("DELETE", path, "", headers, "")
+
+# Global active app for pthread HTTP/1.1 worker threads
+_active_app: App | None = None
+
+def _send_all(fd: i32, s: str) -> None:
+    total = len(s)
+    sent = 0
+    buf = s.bin
+    while sent < total:
+        n = _sock_send(fd, buf + sent, i64(total - sent), i32(0))
+        if n <= 0:
+            break
+        sent += int(n)
+
+def _handle_client_fd(arg: addr[u8]) -> addr[u8] | None:
+    fd = i32(int(arg[0]) | (int(arg[1]) << 8) | (int(arg[2]) << 16) | (int(arg[3]) << 24))
+    _c_free(arg)
+
+    # IPPROTO_TCP=6, TCP_NODELAY=1
+    nd = _c_malloc(i64(4))
+    nd[0] = u8(1)
+    nd[1] = u8(0)
+    nd[2] = u8(0)
+    nd[3] = u8(0)
+    _sock_setsockopt(fd, i32(6), i32(1), nd, i32(4))
+    _c_free(nd)
+
+    buf_size = 65536
+    buf = _c_malloc(i64(buf_size))
+    req_count = 0
+    while req_count < 100:
+        n = _sock_recv(fd, buf, i64(buf_size - 1), i32(0))
+        if n <= 0:
+            break
+        buf[int(n)] = u8(0)
+        raw = unbin(buf)
+        header_end = raw.find("\r\n\r\n")
+        if header_end < 0:
+            break
+        head = raw[0:header_end]
+        body = raw[header_end + 4:len(raw)]
+        lines = head.split("\r\n")
+        if len(lines) == 0:
+            break
+        req_line = lines[0].split(" ")
+        if len(req_line) < 2:
+            break
+        method = req_line[0].upper()
+        target = req_line[1]
+        qs = ""
+        qpos = target.find("?")
+        if qpos >= 0:
+            qs = target[qpos + 1:len(target)]
+            target = target[0:qpos]
+        hdrs: dict[str, str] = {}
+        li = 1
+        while li < len(lines):
+            col = lines[li].find(":")
+            if col > 0:
+                hk = lines[li][0:col].strip().lower()
+                hv = lines[li][col + 1:len(lines[li])].strip()
+                hdrs[hk] = hv
+            li += 1
+        keep_alive = True
+        if "connection" in hdrs and hdrs["connection"].lower() == "close":
+            keep_alive = False
+        if "content-length" in hdrs and _is_int_str(hdrs["content-length"]):
+            expected = int(hdrs["content-length"])
+            while len(body) < expected:
+                more = _sock_recv(fd, buf, i64(buf_size - 1), i32(0))
+                if more <= 0:
+                    break
+                buf[int(more)] = u8(0)
+                body += unbin(buf)
+        if _active_app is not None:
+            req = Request(method.copy(), target.copy(), qs, hdrs, body)
+            resp = _active_app.handle_request(req)
+            resp_body = resp.render_body()
+            conn_hdr = "keep-alive"
+            if not keep_alive:
+                conn_hdr = "close"
+            out = f"HTTP/1.1 {resp.status}\r\nContent-Type: {resp.content_type}\r\nContent-Length: {len(resp_body)}\r\nConnection: {conn_hdr}\r\n"
+            for hk in resp.headers.keys():
+                out += f"{hk}: {resp.headers[hk]}\r\n"
+            out += "\r\n"
+            if method != "HEAD":
+                out += resp_body
+            _send_all(fd, out)
+        req_count += 1
+        if not keep_alive:
+            break
+    _c_free(buf)
+    _sock_close(fd)
+    return None
+
+def serve(app: App, port: int = 8000) -> None:
+    global _active_app
+    _active_app = app
+    # AF_INET=2, SOCK_STREAM=1
+    sfd = _sock_socket(i32(2), i32(1), i32(0))
+    if sfd < 0:
+        raise "vulture: socket() failed"
+    opt = _c_malloc(i64(4))
+    opt[0] = u8(1)
+    opt[1] = u8(0)
+    opt[2] = u8(0)
+    opt[3] = u8(0)
+    # SOL_SOCKET=0xffff on macOS (65535), SO_REUSEADDR=0x0004
+    _sock_setsockopt(sfd, i32(65535), i32(4), opt, i32(4))
+    _c_free(opt)
+
+    sa = _c_malloc(i64(16))
+    i = 0
+    while i < 16:
+        sa[i] = u8(0)
+        i += 1
+    # macOS sockaddr_in: sin_len=16, sin_family=2, sin_port=htons(port), sin_addr=0.0.0.0
+    sa[0] = u8(16)
+    sa[1] = u8(2)
+    sa[2] = u8((port >> 8) & 255)
+    sa[3] = u8(port & 255)
+    rc = _sock_bind(sfd, sa, i32(16))
+    _c_free(sa)
+    if rc < 0:
+        _sock_close(sfd)
+        raise f"vulture: bind() failed on port {port}"
+    if _sock_listen(sfd, i32(128)) < 0:
+        _sock_close(sfd)
+        raise "vulture: listen() failed"
+
+    print(f"Vulture listening on http://127.0.0.1:{port}")
+    tid_buf = _c_malloc(i64(8))
+    while True:
+        cfd = _sock_accept(sfd, None, None)
+        if cfd < 0:
+            continue
+        arg = _c_malloc(i64(4))
+        c = int(cfd)
+        arg[0] = u8(c & 255)
+        arg[1] = u8((c >> 8) & 255)
+        arg[2] = u8((c >> 16) & 255)
+        arg[3] = u8((c >> 24) & 255)
+        if _v_pthread_create(tid_buf, None, _handle_client_fd, arg) == 0:
+            tid_val = (int(tid_buf[0]) | (int(tid_buf[1]) << 8) | (int(tid_buf[2]) << 16) | (int(tid_buf[3]) << 24) |
+                       (int(tid_buf[4]) << 32) | (int(tid_buf[5]) << 40) | (int(tid_buf[6]) << 48) | (int(tid_buf[7]) << 56))
+            _v_pthread_detach(i64(tid_val))
+        else:
+            _c_free(arg)
+            _sock_close(cfd)
