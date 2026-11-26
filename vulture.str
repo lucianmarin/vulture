@@ -1,7 +1,6 @@
 # Vulture — Falcon-inspired HTTP/1.1 web framework for Stricta
 import json
 from json import DOM
-from typing import Callable
 
 # HTTP status constants
 HTTP_200: str = "200 OK"
